@@ -147,20 +147,49 @@ def push_to_hf(model, tokenizer, repo_id, epoch, loss):
     print(f"  Pushed to HF: {repo_id} (epoch {epoch}, loss {loss:.4f})")
 
 
+# ── Device setup (TPU > CUDA > CPU) ───────────────────────────────────────────
+try:
+    import torch_xla.core.xla_model as xm
+    device = xm.xla_device()
+    USE_TPU = True
+    print("TPU detected")
+except ImportError:
+    USE_TPU = False
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
+
+def step_optimizer(scaler, optimizer, model):
+    if USE_TPU:
+        xm.optimizer_step(optimizer)
+        optimizer.zero_grad()
+    else:
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad()
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     login(token=HF_TOKEN)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Device: {device}")
 
     tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
 
-    model   = C3GPT2(latent_len=LATENT_TOKENS).to(device)
-    dataset = C3Dataset(HF_DATASET, tokenizer, MAX_CONTEXT_LEN, MAX_INPUT_LEN)
-    loader  = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
+    model     = C3GPT2(latent_len=LATENT_TOKENS).to(device)
+    dataset   = C3Dataset(HF_DATASET, tokenizer, MAX_CONTEXT_LEN, MAX_INPUT_LEN)
+
+    if USE_TPU:
+        import torch_xla.distributed.parallel_loader as pl
+        loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
+        loader = pl.MpDeviceLoader(loader, device)
+    else:
+        loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
-    scaler    = torch.cuda.amp.GradScaler()
+    scaler    = torch.cuda.amp.GradScaler(enabled=not USE_TPU)
 
     print(f"Dataset: {len(dataset)} samples")
     print(f"Params:  {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M")
@@ -180,30 +209,29 @@ def main():
             input_mask   = batch["input_mask"].to(device)
             labels       = batch["labels"].to(device)
 
-            with torch.cuda.amp.autocast():
+            with torch.cuda.amp.autocast(enabled=not USE_TPU):
                 student_logits = model.forward_student(context_ids, context_mask, input_ids, input_mask)
                 with torch.no_grad():
                     teacher_logits = model.forward_teacher(context_ids, context_mask, input_ids, input_mask)
                 loss, kl, ce = distillation_loss(student_logits, teacher_logits, labels, temp=KL_TEMP)
                 loss = loss / GRAD_ACCUM
 
-            scaler.scale(loss).backward()
+            scaler.scale(loss).backward() if not USE_TPU else loss.backward()
 
             if (step + 1) % GRAD_ACCUM == 0:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad()
+                step_optimizer(scaler, optimizer, model)
 
             total_loss += loss.item() * GRAD_ACCUM
             total_kl   += kl
             total_ce   += ce
             pbar.set_postfix(loss=f"{loss.item()*GRAD_ACCUM:.4f}", kl=f"{kl:.4f}", ce=f"{ce:.4f}")
 
-        avg_loss = total_loss / len(loader)
-        avg_kl   = total_kl   / len(loader)
-        avg_ce   = total_ce   / len(loader)
+        if USE_TPU:
+            xm.mark_step()
+
+        avg_loss = total_loss / len(dataset) * BATCH_SIZE
+        avg_kl   = total_kl   / len(dataset) * BATCH_SIZE
+        avg_ce   = total_ce   / len(dataset) * BATCH_SIZE
         print(f"\nEpoch {epoch} | loss={avg_loss:.4f}  kl={avg_kl:.4f}  ce={avg_ce:.4f}")
 
         if epoch % SAVE_EVERY_N == 0 and avg_loss < best_loss:

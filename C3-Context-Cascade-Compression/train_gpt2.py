@@ -8,19 +8,20 @@ Usage:
     python train_gpt2.py
 """
 
-import os, json, tempfile
+import os, tempfile
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from transformers import GPT2Model, GPT2LMHeadModel, GPT2Tokenizer
 from huggingface_hub import HfApi, login
+from datasets import load_dataset
 from tqdm.auto import tqdm
 
 # ── Config ────────────────────────────────────────────────────────────────────
 HF_REPO_ID      = "youngbrett48/c3-gpt2"
 HF_TOKEN        = os.environ.get("HF_TOKEN", "")  # set via: export HF_TOKEN=hf_...
-DATA_PATH       = "dataset/arxiv_ai_papers_val.json"
+HF_DATASET      = "Elriggs/openwebtext-100k"
 
 LATENT_TOKENS   = 32
 MAX_CONTEXT_LEN = 512
@@ -73,7 +74,7 @@ class C3GPT2(nn.Module):
 
 # ── Loss ──────────────────────────────────────────────────────────────────────
 def distillation_loss(student_logits, teacher_logits, labels, temp=2.0, alpha=0.5):
-    B, _, V = student_logits.shape
+    _, _, V = student_logits.shape
     s_log = F.log_softmax(student_logits / temp, dim=-1).view(-1, V)
     t_prob = F.softmax(teacher_logits / temp, dim=-1).view(-1, V)
     kl = F.kl_div(s_log, t_prob, reduction="batchmean") * (temp ** 2)
@@ -85,9 +86,13 @@ def distillation_loss(student_logits, teacher_logits, labels, temp=2.0, alpha=0.
 
 # ── Dataset ───────────────────────────────────────────────────────────────────
 class C3Dataset(Dataset):
-    def __init__(self, path, tokenizer, max_ctx=512, max_inp=256):
-        with open(path) as f:
-            self.data = json.load(f)
+    """
+    Splits each openwebtext document into two halves:
+      context = first half  (what the encoder compresses)
+      input   = second half (what the decoder must predict)
+    """
+    def __init__(self, hf_dataset_name, tokenizer, max_ctx=512, max_inp=256):
+        self.data    = load_dataset(hf_dataset_name, split="train")
         self.tok     = tokenizer
         self.max_ctx = max_ctx
         self.max_inp = max_inp
@@ -96,21 +101,19 @@ class C3Dataset(Dataset):
         return len(self.data)
 
     def __getitem__(self, idx):
-        convs  = {c["from"]: c["value"] for c in self.data[idx]["conversations"]}
-        context = convs.get("context", "")
-        human   = convs.get("human", "")
-        gpt     = convs.get("gpt", "")
-        prompt  = f"{human}\n{gpt}"
+        text = self.data[idx]["text"]
+        mid  = len(text) // 2
+        context = text[:mid]
+        inp_text = text[mid:]
 
-        ctx_enc = self.tok(context, max_length=self.max_ctx, truncation=True,
+        ctx_enc = self.tok(context,  max_length=self.max_ctx, truncation=True,
                            padding="max_length", return_tensors="pt")
-        inp_enc = self.tok(prompt,  max_length=self.max_inp, truncation=True,
+        inp_enc = self.tok(inp_text, max_length=self.max_inp, truncation=True,
                            padding="max_length", return_tensors="pt")
 
-        input_ids  = inp_enc.input_ids[0]
-        labels     = input_ids.clone()
-        human_len  = self.tok(human, return_tensors="pt").input_ids.shape[1]
-        labels[:human_len] = -100
+        input_ids = inp_enc.input_ids[0]
+        labels    = input_ids.clone()
+        labels[labels == self.tok.pad_token_id] = -100
 
         return {
             "context_ids":  ctx_enc.input_ids[0],
@@ -154,7 +157,7 @@ def main():
     tokenizer.pad_token = tokenizer.eos_token
 
     model   = C3GPT2(latent_len=LATENT_TOKENS).to(device)
-    dataset = C3Dataset(DATA_PATH, tokenizer, MAX_CONTEXT_LEN, MAX_INPUT_LEN)
+    dataset = C3Dataset(HF_DATASET, tokenizer, MAX_CONTEXT_LEN, MAX_INPUT_LEN)
     loader  = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
     scaler    = torch.cuda.amp.GradScaler()
